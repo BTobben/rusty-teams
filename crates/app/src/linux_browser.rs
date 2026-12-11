@@ -166,6 +166,11 @@ pub fn note_backend_event(event: &BackendEvent) {
             if let Some(transport) = WEBKITGTK.get().cloned() {
                 app_base::runtime::handle().spawn(async move {
                     let _ = transport.show_login(false).await;
+                    if chatsvc::RealtimeConfig::default().native
+                        && let Err(error) = transport.allow_parking().await
+                    {
+                        log::debug!("Could not enable WebKitGTK parking: {error}");
+                    }
                 });
             }
         }

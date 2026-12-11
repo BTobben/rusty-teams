@@ -29,6 +29,7 @@ pub struct WebKitTransport {
     requests: mpsc::Sender<Pending>,
     events: broadcast::Sender<TabEvent>,
     sign_in: watch::Receiver<Option<SignInPhase>>,
+    holds: watch::Sender<u64>,
     shutdown: watch::Sender<bool>,
     stopped: watch::Receiver<bool>,
 }
@@ -46,6 +47,7 @@ impl WebKitTransport {
         let (requests, receiver) = mpsc::channel(32);
         let (events, _) = broadcast::channel(128);
         let (sign_in_updates, sign_in) = watch::channel(None);
+        let (holds, hold_updates) = watch::channel(0);
         let (shutdown, stopping) = watch::channel(false);
         let (finished, stopped) = watch::channel(false);
         let task = tokio::spawn(drive(
@@ -53,6 +55,7 @@ impl WebKitTransport {
             receiver,
             events.clone(),
             sign_in_updates,
+            hold_updates,
             stopping,
             finished,
         ));
@@ -60,6 +63,7 @@ impl WebKitTransport {
             requests,
             events,
             sign_in,
+            holds,
             shutdown,
             stopped,
         };
@@ -91,6 +95,12 @@ impl WebKitTransport {
         let _ = tokio::time::timeout(GRACEFUL_STOP, self.request("Host.stop", Value::Null)).await;
         let _ = self.shutdown.send(true);
         let _ = stopped.wait_for(|done| *done).await;
+    }
+
+    pub async fn allow_parking(&self) -> Result<()> {
+        self.request("Host.allowParking", Value::Null)
+            .await
+            .map(drop)
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
@@ -185,8 +195,8 @@ impl Transport for WebKitTransport {
 
     fn wake(&self, app: App) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            if app == App::Teams && self.status().await?.app_tab_open {
-                self.request("Page.reload", Value::Null).await?;
+            if app == App::Teams {
+                self.request("Host.wake", Value::Null).await?;
             }
             Ok(())
         })
@@ -203,6 +213,18 @@ impl Transport for WebKitTransport {
     fn supports_cookie_storage(&self) -> bool {
         true
     }
+
+    fn hold(&self, app: App, held: bool) {
+        if app == App::Teams {
+            self.holds.send_modify(|count| {
+                *count = if held {
+                    count.saturating_add(1)
+                } else {
+                    count.saturating_sub(1)
+                };
+            });
+        }
+    }
 }
 
 fn unavailable(reason: impl Into<String>) -> Error {
@@ -217,6 +239,7 @@ async fn drive(
     mut requests: mpsc::Receiver<Pending>,
     events: broadcast::Sender<TabEvent>,
     sign_in: watch::Sender<Option<SignInPhase>>,
+    mut holds: watch::Receiver<u64>,
     mut stopping: watch::Receiver<bool>,
     finished: watch::Sender<bool>,
 ) {
@@ -225,7 +248,24 @@ async fn drive(
     let (writer, mut outgoing) = mpsc::channel::<Vec<u8>>(32);
     // A reply can be larger than the pipe buffer while a request is still being written.
     let mut write_task = tokio::spawn(async move {
-        while let Some(line) = outgoing.recv().await {
+        loop {
+            let line = tokio::select! {
+                biased;
+                updated = holds.changed() => {
+                    if updated.is_err() { break; }
+                    let mut line = serde_json::to_vec(&Request {
+                        id: 0,
+                        method: "Host.holds".into(),
+                        params: json!(*holds.borrow_and_update()),
+                    }).expect("serialize WebKitGTK hold count");
+                    line.push(b'\n');
+                    line
+                }
+                line = outgoing.recv() => {
+                    let Some(line) = line else { break; };
+                    line
+                }
+            };
             if input.write_all(&line).await.is_err() {
                 break;
             }
@@ -296,10 +336,17 @@ mod tests {
         let (_requests, receiver) = mpsc::channel(1);
         let (events, _) = broadcast::channel(1);
         let (sign_in, _) = watch::channel(None);
+        let (_holds, hold_updates) = watch::channel(0);
         let (stop, stopping) = watch::channel(false);
         let (finished, mut stopped) = watch::channel(false);
         let task = tokio::spawn(drive(
-            process, receiver, events, sign_in, stopping, finished,
+            process,
+            receiver,
+            events,
+            sign_in,
+            hold_updates,
+            stopping,
+            finished,
         ));
 
         stop.send(true).unwrap();

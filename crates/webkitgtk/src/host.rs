@@ -5,7 +5,7 @@ use std::io::{BufRead, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::future::{Either, select};
 use gtk::glib;
@@ -24,6 +24,9 @@ use crate::{Reply, Request, SignInPhase};
 
 const WORLD: &str = "rusty-teams";
 const MESSAGE: &str = "rustyTeamsBinding";
+const PARK_PATH: &str = "/robots.txt";
+const PARK_DELAY: Duration = Duration::from_secs(60);
+const PARK_POLL: Duration = Duration::from_secs(15);
 const RELAY: &str = r#"
     window.addEventListener('rustyTeamsBinding', event => {
         if (typeof event.detail === 'string') {
@@ -43,6 +46,10 @@ struct Host {
     sites: Sites,
     committed: Cell<bool>,
     signing_in: Cell<bool>,
+    parking_since: Cell<Option<Instant>>,
+    park_origin: RefCell<Option<String>>,
+    holds: Cell<u64>,
+    in_flight: Cell<usize>,
     next_script: Cell<u64>,
     scripts: RefCell<HashMap<String, UserScript>>,
     bindings: RefCell<HashMap<String, UserScript>>,
@@ -57,14 +64,19 @@ struct Sites {
 
 impl Sites {
     fn allows(self, uri: &str) -> bool {
-        Url::parse(uri).is_ok_and(|url| {
-            matches!(url.scheme(), "http" | "https")
-                && url.username().is_empty()
-                && url.password().is_none()
-                && self
-                    .origins
-                    .contains(&url.origin().ascii_serialization().as_str())
-        })
+        self.trusted_origin(uri).is_some()
+    }
+
+    fn trusted_origin(self, uri: &str) -> Option<String> {
+        let url = Url::parse(uri).ok()?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return None;
+        }
+        let origin = url.origin().ascii_serialization();
+        self.origins.contains(&origin.as_str()).then_some(origin)
     }
 
     fn patterns(self) -> Vec<String> {
@@ -119,11 +131,20 @@ fn run(profile: &Path, sites: Sites) -> HostResult<()> {
                 answer(request.id, Ok(Value::Null));
                 break;
             }
+            if request.method == "Host.holds" {
+                host.update_holds(request.params.as_u64().unwrap_or_default());
+                continue;
+            }
+            let page_command = !request.method.starts_with("Host.");
+            if page_command {
+                host.in_flight.set(host.in_flight.get() + 1);
+            }
             glib::spawn_future_local(async move {
-                answer(
-                    request.id,
-                    host.handle(&request.method, &request.params).await,
-                );
+                let result = host.handle(&request.method, &request.params).await;
+                if page_command {
+                    host.in_flight.set(host.in_flight.get() - 1);
+                }
+                answer(request.id, result);
             });
         }
         host.window.destroy();
@@ -180,6 +201,10 @@ impl Host {
             .network_session(&network)
             .user_content_manager(&manager)
             .build();
+        if let Some(settings) = webkit6::prelude::WebViewExt::settings(&view) {
+            // A parked document must not keep the previous Teams app alive in the back-forward cache.
+            settings.set_enable_page_cache(false);
+        }
         let window = gtk::Window::builder()
             .title("Rusty Teams sign-in")
             .default_width(960)
@@ -196,6 +221,10 @@ impl Host {
             sites,
             committed: Cell::new(false),
             signing_in: Cell::new(false),
+            parking_since: Cell::new(None),
+            park_origin: RefCell::default(),
+            holds: Cell::new(0),
+            in_flight: Cell::new(0),
             next_script: Cell::new(0),
             scripts: RefCell::default(),
             bindings: RefCell::default(),
@@ -224,6 +253,7 @@ impl Host {
             if (host.sites.is_login)(&uri) {
                 host.window.present();
                 if !host.signing_in.replace(true) {
+                    host.parking_since.set(None);
                     write(&Reply::SignIn {
                         phase: SignInPhase::AwaitingSignIn,
                     });
@@ -275,8 +305,24 @@ impl Host {
                     host.committed.set(true);
                     emit("Page.frameNavigated", json!({"frame": {}}));
                 }
+                LoadEvent::Finished => host.on_load_finished(),
                 _ => {}
             }
+        });
+        let host = Rc::downgrade(self);
+        self.view.connect_load_failed(move |_, _, uri, _| {
+            let Some(host) = host.upgrade() else {
+                return false;
+            };
+            host.is_park_uri(uri) && host.wake_parked()
+        });
+        let host = Rc::downgrade(self);
+        glib::timeout_add_local(PARK_POLL, move || {
+            let Some(host) = host.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            host.park_if_due(Instant::now());
+            glib::ControlFlow::Continue
         });
         let main_loop = self.main_loop.clone();
         self.view
@@ -302,6 +348,84 @@ impl Host {
 
     fn on_teams(&self) -> bool {
         self.committed.get() && self.view.uri().is_some_and(|uri| self.sites.allows(&uri))
+    }
+
+    fn delay_parking(&self) {
+        if self.parking_since.get().is_some() {
+            self.parking_since.set(Some(Instant::now()));
+        }
+    }
+
+    fn is_park_uri(&self, uri: &str) -> bool {
+        self.park_origin
+            .borrow()
+            .as_ref()
+            .is_some_and(|origin| uri.strip_suffix(PARK_PATH) == Some(origin.as_str()))
+    }
+
+    fn on_load_finished(&self) {
+        if self.committed.get() && self.view.uri().is_some_and(|uri| self.is_park_uri(&uri)) {
+            eprintln!("WebKitGTK: Teams tab parked");
+        } else {
+            self.park_origin.take();
+            self.delay_parking();
+        }
+    }
+
+    fn park_if_due(&self, now: Instant) {
+        let due = self
+            .parking_since
+            .get()
+            .is_some_and(|since| now.saturating_duration_since(since) >= PARK_DELAY);
+        if !due
+            || self.holds.get() != 0
+            || self.in_flight.get() != 0
+            || self.signing_in.get()
+            || self.window.is_visible()
+            || self.view.is_loading()
+            || !self.committed.get()
+            || self.park_origin.borrow().is_some()
+        {
+            return;
+        }
+        let Some(origin) = self
+            .view
+            .uri()
+            .and_then(|uri| self.sites.trusted_origin(&uri))
+        else {
+            return;
+        };
+        let park_url = format!("{origin}{PARK_PATH}");
+        self.park_origin.replace(Some(origin));
+        self.committed.set(false);
+        self.view.load_uri(&park_url);
+    }
+
+    fn wake_parked(&self) -> bool {
+        let Some(origin) = self.park_origin.take() else {
+            return false;
+        };
+        eprintln!("WebKitGTK: Teams tab waking");
+        self.delay_parking();
+        self.committed.set(false);
+        self.view.load_uri(&format!("{origin}/"));
+        true
+    }
+
+    fn update_holds(&self, holds: u64) {
+        if self.holds.replace(holds) != holds {
+            self.delay_parking();
+            if holds > 0 {
+                self.wake_parked();
+            }
+        }
+    }
+
+    fn wake(&self) {
+        if !self.wake_parked() && self.on_teams() && !self.view.is_loading() {
+            self.delay_parking();
+            self.view.reload();
+        }
     }
 
     fn script(&self, source: &str) -> UserScript {
@@ -332,6 +456,16 @@ impl Host {
                 }
                 return Ok(json!(visible));
             }
+            "Host.allowParking" => {
+                if self.parking_since.get().is_none() && !self.signing_in.get() {
+                    self.parking_since.set(Some(Instant::now()));
+                }
+                return Ok(Value::Null);
+            }
+            "Host.wake" => {
+                self.wake();
+                return Ok(Value::Null);
+            }
             "Page.removeScriptToEvaluateOnNewDocument" => {
                 if let Some(script) = self
                     .scripts
@@ -360,7 +494,7 @@ impl Host {
                 Ok(json!({"identifier":id.to_string()}))
             }
             "Page.reload" => {
-                self.view.reload();
+                self.wake();
                 Ok(json!({}))
             }
             "Storage.getCookies" => self.get_cookies().await,
@@ -660,12 +794,39 @@ mod tests {
             host.handle("Host.show", &json!({"visible": false}))
                 .await
                 .unwrap();
+            let now = Instant::now();
+            host.park_if_due(now + PARK_DELAY);
+            assert!(host.park_origin.borrow().is_none());
+            host.handle("Host.allowParking", &Value::Null)
+                .await
+                .unwrap();
+            host.park_if_due(now);
+            assert!(host.park_origin.borrow().is_none());
+
+            host.update_holds(1);
+            host.park_if_due(Instant::now() + PARK_DELAY);
+            assert!(host.park_origin.borrow().is_none());
+            host.update_holds(0);
+            host.in_flight.set(1);
+            host.park_if_due(Instant::now() + PARK_DELAY);
+            assert!(host.park_origin.borrow().is_none());
+            host.in_flight.set(0);
+            host.park_if_due(Instant::now() + PARK_DELAY);
+            loaded(&host).await;
+            assert!(host.view.uri().is_some_and(|uri| host.is_park_uri(&uri)));
             assert_eq!(
                 host.evaluate("localStorage.getItem('test-saved')")
                     .await
                     .unwrap()["result"]["value"],
                 "yes"
             );
+            assert_eq!(
+                host.get_cookies().await.unwrap()["cookies"][0]["value"],
+                "test-key"
+            );
+            host.handle("Host.wake", &Value::Null).await.unwrap();
+            loaded(&host).await;
+            assert_eq!(host.view.uri().as_deref(), Some(sites.start));
             host.window.destroy();
         });
         drop(host);
