@@ -189,6 +189,7 @@ fn transport(
     #[cfg(windows)] sign_in_title: String,
     #[cfg(windows)] os_sso: bool,
     #[cfg(not(windows))] store: &Arc<Store>,
+    #[cfg(all(target_os = "linux", feature = "webkitgtk"))] home_org: bool,
 ) -> Arc<dyn session::Transport> {
     #[cfg(windows)]
     if endpoint.is_none() {
@@ -212,6 +213,17 @@ fn transport(
             },
         });
         task_dialog::install_host(transport.clone());
+        return transport;
+    }
+    #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+    if std::env::var_os("TEAMS_WEBKITGTK").is_some_and(|value| value == "1")
+        && endpoint.is_none()
+        && database.is_none()
+        && home_org
+        && account.context == app_base::account_context::TeamsContext::Work
+        && let Some(transport) =
+            linux_browser::start_webkitgtk(&data_path(teams_webkitgtk::PROFILE_FOLDER))
+    {
         return transport;
     }
     #[cfg(not(windows))]
@@ -257,6 +269,24 @@ fn open_store(path: &std::path::Path) -> Store {
 }
 
 fn main() {
+    #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args
+            .next()
+            .is_some_and(|argument| argument == teams_webkitgtk::HOST_ARGUMENT)
+        {
+            let result = args
+                .next()
+                .ok_or_else(|| "Missing WebKitGTK profile directory".to_owned())
+                .and_then(|profile| teams_webkitgtk::run_host(std::path::Path::new(&profile)));
+            if let Err(error) = result {
+                eprintln!("WebKitGTK: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     video_player::prepare_locale();
     let arguments = match parse_arguments(std::env::args().skip(1)) {
         Ok(arguments) => arguments,
@@ -476,6 +506,8 @@ fn main() {
             arguments.database.as_deref(),
             &account,
             &store,
+            #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+            orgs.active_guest().is_none(),
         );
         let activity = user_activity::track(user_input.clone());
         let guest_tenant = orgs.active_guest().map(|org| org.id.clone());

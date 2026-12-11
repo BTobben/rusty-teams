@@ -240,6 +240,11 @@ fn account_paths(data_dir: &Path) -> Vec<PathBuf> {
 }
 
 fn is_account_entry(name: &str) -> bool {
+    // A build without the optional host must still clear a profile created by one with it.
+    #[cfg(target_os = "linux")]
+    if name == "WebKitGTK" {
+        return true;
+    }
     ACCOUNT_ENTRIES.contains(&name) || cache_suffix(name).is_some()
 }
 
