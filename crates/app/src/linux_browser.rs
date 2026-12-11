@@ -101,6 +101,57 @@ fn sign_in_after_browser_ready(visible_login: bool) -> BrowserSignInState {
 
 static CONSUMER_REFUSED: AtomicBool = AtomicBool::new(false);
 
+#[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+static WEBKITGTK: std::sync::OnceLock<Arc<teams_webkitgtk::WebKitTransport>> =
+    std::sync::OnceLock::new();
+
+#[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+pub fn start_webkitgtk(profile: &Path) -> Option<Arc<dyn session::Transport>> {
+    let executable = std::env::current_exe().ok()?;
+    let first_run = !profile.exists();
+    let result = app_base::runtime::handle().block_on(teams_webkitgtk::WebKitTransport::start(
+        &executable,
+        profile,
+    ));
+    match result {
+        Ok(transport) => {
+            let transport = Arc::new(transport);
+            let _ = WEBKITGTK.set(transport.clone());
+            if first_run {
+                LOGIN_LAUNCH.store(LoginLaunch::Opening as u8, Ordering::SeqCst);
+                publish_sign_in(BrowserSignInState::Opening);
+            }
+            let mut sign_in = transport.sign_in();
+            app_base::runtime::handle().spawn(async move {
+                use teams_webkitgtk::SignInPhase;
+                loop {
+                    match *sign_in.borrow_and_update() {
+                        Some(SignInPhase::AwaitingSignIn) => {
+                            LOGIN_LAUNCH.store(LoginLaunch::Shown as u8, Ordering::SeqCst);
+                            publish_sign_in(BrowserSignInState::AwaitingSignIn);
+                        }
+                        Some(SignInPhase::ReturnedToTeams)
+                            if login_launch() != LoginLaunch::Idle =>
+                        {
+                            publish_sign_in(BrowserSignInState::Finishing);
+                            trigger_live_retry();
+                        }
+                        _ => {}
+                    }
+                    if sign_in.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
+            Some(transport)
+        }
+        Err(error) => {
+            log::warn!("WebKitGTK startup failed, using the configured browser: {error}");
+            None
+        }
+    }
+}
+
 pub fn note_backend_event(event: &BackendEvent) {
     if let BackendEvent::LiveRetry(retry) = event
         && let Ok(mut slot) = live_retry_slot().lock()
@@ -111,6 +162,17 @@ pub fn note_backend_event(event: &BackendEvent) {
         BackendEvent::Connection(crate::backend::ConnectionState::Online) => {
             LOGIN_LAUNCH.store(LoginLaunch::Idle as u8, Ordering::SeqCst);
             publish_sign_in(BrowserSignInState::Idle);
+            #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+            if let Some(transport) = WEBKITGTK.get().cloned() {
+                app_base::runtime::handle().spawn(async move {
+                    let _ = transport.show_login(false).await;
+                    if chatsvc::RealtimeConfig::default().native
+                        && let Err(error) = transport.allow_parking().await
+                    {
+                        log::debug!("Could not enable WebKitGTK parking: {error}");
+                    }
+                });
+            }
         }
         BackendEvent::Connection(crate::backend::ConnectionState::UnsupportedAccount) => {
             CONSUMER_REFUSED.store(true, Ordering::SeqCst);
@@ -137,6 +199,36 @@ pub fn note_backend_event(event: &BackendEvent) {
 /// `force` is the banner action: it may open the window again after the user closed it.
 /// An automatic request opens it once and does not reopen a closed window.
 pub fn request_login_window(force: bool) {
+    #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+    if let Some(transport) = WEBKITGTK.get().cloned() {
+        if force
+            || LOGIN_LAUNCH
+                .compare_exchange(
+                    LoginLaunch::Idle as u8,
+                    LoginLaunch::Shown as u8,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+        {
+            LOGIN_LAUNCH.store(LoginLaunch::Shown as u8, Ordering::SeqCst);
+            app_base::runtime::handle().spawn(async move {
+                let result = transport.show_login(true).await;
+                if login_launch() == LoginLaunch::Idle {
+                    return;
+                }
+                match result {
+                    Ok(true) => publish_sign_in(BrowserSignInState::AwaitingSignIn),
+                    Ok(false) => publish_sign_in(BrowserSignInState::Finishing),
+                    Err(error) => {
+                        LOGIN_LAUNCH.store(LoginLaunch::Idle as u8, Ordering::SeqCst);
+                        publish_sign_in(BrowserSignInState::Failed(error.to_string()));
+                    }
+                }
+            });
+        }
+        return;
+    }
     let Some(browser) = LINUX_BROWSER.get().cloned() else {
         return;
     };
@@ -601,6 +693,10 @@ pub fn start(store: Arc<store::Store>, context: TeamsContext) -> Arc<dyn session
 }
 
 pub fn stop() {
+    #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+    if let Some(transport) = WEBKITGTK.get() {
+        app_base::runtime::handle().block_on(transport.stop());
+    }
     let Some(browser) = LINUX_BROWSER.get().cloned() else {
         return;
     };
