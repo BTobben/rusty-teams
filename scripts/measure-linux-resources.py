@@ -52,8 +52,13 @@ def measure(phase, process, seconds, clock_ticks):
     peak_processes = 0
     incomplete = False
     while True:
-        if process.poll() is not None:
-            raise RuntimeError("The app exited. Quit any existing Rusty Teams instance before the run.")
+        exit_code = process.poll()
+        if exit_code is not None:
+            raise RuntimeError(
+                f"The original app process exited with status {exit_code} during {phase}. "
+                "A first sign-in or account switch can restart the app. Use a profile that has "
+                "already signed in and quit any running Rusty Teams instance before the run."
+            )
         ticks, pss_kib, memory_samples = process_sample(process.pid)
         if previous_ticks is not None:
             total_ticks += sum(current - previous_ticks.get(pid, 0) for pid, current in ticks.items())
@@ -83,8 +88,9 @@ def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
-            "Quit Rusty Teams first. For a comparison, use the same test account, chat, and browser "
-            "for both runs. The demo mode has no sign-in browser. The app stays open after the run. "
+            "For browser measurements, sign in once before benchmarking, then quit Rusty Teams. "
+            "Use the same test account, chat, and browser for both runs. The demo mode has no "
+            "sign-in browser. The app stays open after the run. "
             "CPU is reported as a percentage of one core. PSS apportions shared RAM. "
             "The samples can miss short-lived processes. "
             "Only processes in the new Linux session are sampled, so host helpers started "
