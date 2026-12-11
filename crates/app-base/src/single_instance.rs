@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 
 static ACTIVATION: AtomicBool = AtomicBool::new(false);
 static COMMANDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+#[cfg(target_os = "linux")]
+static ACTIVITY: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(200);
 const RETRY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -19,9 +21,22 @@ pub fn take_activation() -> bool {
 }
 
 pub fn queue_command(command: &str) {
+    push_command(command);
+    #[cfg(target_os = "linux")]
+    if !command.is_empty() {
+        ACTIVITY.notify_one();
+    }
+}
+
+fn push_command(command: &str) {
     if !command.is_empty() {
         COMMANDS.lock().unwrap().push(command.to_owned());
     }
+}
+
+#[cfg(target_os = "linux")]
+pub async fn wait_for_activity() {
+    ACTIVITY.notified().await;
 }
 
 pub fn take_commands() -> Vec<String> {
@@ -29,8 +44,10 @@ pub fn take_commands() -> Vec<String> {
 }
 
 fn received(message: &[u8]) {
-    queue_command(String::from_utf8_lossy(message).trim());
+    push_command(String::from_utf8_lossy(message).trim());
     ACTIVATION.store(true, Ordering::Release);
+    #[cfg(target_os = "linux")]
+    ACTIVITY.notify_one();
 }
 
 /// `command` travels to the running instance, which queues it for `take_commands`.

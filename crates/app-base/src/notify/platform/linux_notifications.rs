@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
+use tokio::sync::{Notify, mpsc};
 use zbus::Connection;
 use zbus::zvariant::{OwnedValue, Value};
 
@@ -140,10 +141,9 @@ impl History {
 }
 
 pub struct DesktopNotifications {
-    commands: Sender<Command>,
+    commands: mpsc::UnboundedSender<Command>,
     events: Mutex<Receiver<NotificationEvent>>,
     startup: Mutex<Option<Startup>>,
-    worker_gone: AtomicBool,
 }
 
 struct Startup {
@@ -152,8 +152,8 @@ struct Startup {
 }
 
 impl DesktopNotifications {
-    pub fn start() -> Option<Self> {
-        let (command_tx, command_rx) = channel();
+    pub fn start(wake: Arc<Notify>) -> Option<Self> {
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = channel();
         let (ready_tx, ready_rx) = channel();
         thread::Builder::new()
@@ -166,10 +166,12 @@ impl DesktopNotifications {
                     Ok(runtime) => runtime,
                     Err(error) => {
                         let _ = ready_tx.send(Err(error.to_string()));
+                        wake.notify_one();
                         return;
                     }
                 };
-                runtime.block_on(worker(command_rx, event_tx, ready_tx));
+                runtime.block_on(worker(command_rx, event_tx, ready_tx, &wake));
+                wake.notify_one();
             })
             .ok()?;
         Some(Self {
@@ -179,21 +181,20 @@ impl DesktopNotifications {
                 ready: ready_rx,
                 since: Instant::now(),
             })),
-            worker_gone: AtomicBool::new(false),
         })
     }
 
     /// Without a notification daemon the caller falls back to its own toast windows.
     pub fn failed(&self) -> bool {
-        if self.worker_gone.load(Ordering::Relaxed) {
-            log_missing_once("notification worker stopped");
-            return true;
-        }
         let Ok(mut startup) = self.startup.lock() else {
             return true;
         };
         let Some(pending) = startup.as_ref() else {
-            return false;
+            let stopped = self.commands.is_closed();
+            if stopped {
+                log_missing_once("notification worker stopped");
+            }
+            return stopped;
         };
         let error = match pending.ready.try_recv() {
             Ok(Ok(())) => {
@@ -212,17 +213,11 @@ impl DesktopNotifications {
     /// Publishes `visible`, closes the notifications with the logical keys in `close`, and
     /// withdraws from the desktop's history the notifications with the replace keys in `withdraw`.
     pub fn sync(&self, visible: Vec<BusNotification>, close: Vec<String>, withdraw: Vec<String>) {
-        if self
-            .commands
-            .send(Command::Sync {
-                visible,
-                close,
-                withdraw,
-            })
-            .is_err()
-        {
-            self.worker_gone.store(true, Ordering::Relaxed);
-        }
+        let _ = self.commands.send(Command::Sync {
+            visible,
+            close,
+            withdraw,
+        });
     }
 
     pub fn poll(&self) -> Vec<NotificationEvent> {
@@ -274,9 +269,10 @@ fn fingerprint(note: &BusNotification) -> u64 {
 }
 
 async fn worker(
-    commands: Receiver<Command>,
+    mut commands: mpsc::UnboundedReceiver<Command>,
     events: Sender<NotificationEvent>,
     ready: Sender<Result<(), String>>,
+    wake: &Notify,
 ) {
     let connection = match Connection::session().await {
         Ok(connection) => connection,
@@ -293,6 +289,7 @@ async fn worker(
         }
     };
     let _ = ready.send(Ok(()));
+    wake.notify_one();
 
     let mut by_replace: HashMap<String, Published> = HashMap::new();
     let mut by_dbus: HashMap<u32, String> = HashMap::new();
@@ -313,13 +310,12 @@ async fn worker(
 
     loop {
         tokio::select! {
-            biased;
             message = action_stream.next() => {
                 let Some(message) = message else { break };
                 if let Ok(message) = message
                     && let Some(event) = parse_action_invoked(&message, &by_dbus, &history)
                 {
-                    let _ = events.send(event);
+                    publish_event(&events, wake, event);
                 }
             }
             message = async {
@@ -328,10 +324,12 @@ async fn worker(
                     None => std::future::pending().await,
                 }
             } => {
-                if let Some(Ok(message)) = message
+                if message.is_none() {
+                    replied_stream = None;
+                } else if let Some(Ok(message)) = message
                     && let Some(event) = parse_replied(&message, &by_dbus, &history)
                 {
-                    let _ = events.send(event);
+                    publish_event(&events, wake, event);
                 }
             }
             message = async {
@@ -340,47 +338,51 @@ async fn worker(
                     None => std::future::pending().await,
                 }
             } => {
-                if let Some(Ok(message)) = message {
+                if message.is_none() {
+                    closed_stream = None;
+                } else if let Some(Ok(message)) = message {
                     if let Ok((dbus_id, reason)) = message.body().deserialize::<(u32, u32)>() {
                         history.forget(dbus_id, reason);
                     }
                     if let Some(event) = parse_closed(&message, &by_dbus) {
-                        let _ = events.send(event);
+                        publish_event(&events, wake, event);
                     }
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(40)) => {
-                let mut latest = None;
-                let mut close = Vec::new();
-                let mut withdraw = Vec::new();
+            command = commands.recv() => {
+                let Some(Command::Sync { mut visible, mut close, mut withdraw }) = command else { return };
                 loop {
                     match commands.try_recv() {
-                        Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => return,
-                        Err(TryRecvError::Empty) => break,
-                        Ok(Command::Sync { visible, close: closing, withdraw: withdrawing }) => {
+                        Ok(Command::Shutdown) | Err(mpsc::error::TryRecvError::Disconnected) => return,
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Ok(Command::Sync { visible: newer, close: closing, withdraw: withdrawing }) => {
                             close.extend(closing);
                             withdraw.extend(withdrawing);
-                            latest = Some(visible);
+                            visible = newer;
                         }
                     }
                 }
-                if let Some(visible) = latest {
-                    apply_sync(
-                        &connection,
-                        Tables {
-                            by_replace: &mut by_replace,
-                            by_dbus: &mut by_dbus,
-                            history: &mut history,
-                        },
-                        visible,
-                        close,
-                        withdraw,
-                        supports_inline_reply,
-                    )
-                    .await;
-                }
+                apply_sync(
+                    &connection,
+                    Tables {
+                        by_replace: &mut by_replace,
+                        by_dbus: &mut by_dbus,
+                        history: &mut history,
+                    },
+                    visible,
+                    close,
+                    withdraw,
+                    supports_inline_reply,
+                )
+                .await;
             }
         }
+    }
+}
+
+fn publish_event(events: &Sender<NotificationEvent>, wake: &Notify, event: NotificationEvent) {
+    if events.send(event).is_ok() {
+        wake.notify_one();
     }
 }
 
@@ -668,6 +670,23 @@ pub fn notifications_inhibited() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_desktop_action_wakes_the_ui_with_the_event_already_queued() {
+        let (sender, receiver) = channel();
+        let wake = Notify::new();
+        let event = NotificationEvent::Action {
+            logical_key: "synthetic-notification".into(),
+            action_id: "default".into(),
+        };
+
+        publish_event(&sender, &wake, event.clone());
+
+        tokio::time::timeout(Duration::from_secs(1), wake.notified())
+            .await
+            .unwrap();
+        assert_eq!(receiver.try_recv().unwrap(), event);
+    }
 
     #[test]
     fn fingerprint_changes_with_body() {

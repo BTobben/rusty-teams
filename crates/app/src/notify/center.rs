@@ -1,11 +1,15 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Offset, Utc};
 use gpui_kit::*;
 use store::Sidebar;
 use teams_core::{ForcedAvailability, ForcedKind};
+#[cfg(target_os = "linux")]
+use tokio::sync::Notify;
 
 use super::badge::{Badge, badge_for};
 #[cfg(target_os = "linux")]
@@ -54,6 +58,8 @@ use crate::settings_section::SettingsSection;
 use crate::single_instance;
 
 const TICK: Duration = Duration::from_millis(33);
+#[cfg(target_os = "linux")]
+const IDLE_TICK: Duration = Duration::from_millis(250);
 const SLIDE_DURATION: Duration = Duration::from_millis(180);
 const SLIDE_DISTANCE: f32 = 48.;
 const DEMO_SPEC_DELAY: Duration = Duration::from_secs(3);
@@ -117,6 +123,8 @@ pub struct NotificationCenter {
     unread_mentions: HashSet<String>,
     tray: Option<Tray>,
     #[cfg(target_os = "linux")]
+    wake: Arc<Notify>,
+    #[cfg(target_os = "linux")]
     desktop: Option<DesktopNotifications>,
     #[cfg(target_os = "linux")]
     desktop_close: Vec<String>,
@@ -155,11 +163,18 @@ impl NotificationCenter {
         let mut settings = settings::load(&app.read(cx).store);
         settings.account = app.read(cx).account_chat_settings().notifications;
         let app_icon = active_appearance::current(cx).app_icon;
+        #[cfg(target_os = "linux")]
+        let wake = Arc::new(Notify::new());
         let initial_presence = tray_presence_from(&app.read(cx), false);
         let tray = if app.read(cx).mode.demo || !settings.show_in_tray {
             None
         } else {
-            Tray::new(initial_presence.clone(), app_icon.png())
+            Tray::new(
+                initial_presence.clone(),
+                app_icon.png(),
+                #[cfg(target_os = "linux")]
+                wake.clone(),
+            )
         };
         let last_tray_presence = tray.as_ref().map(|_| initial_presence);
         platform::set_window_icon(window, app_icon.png());
@@ -214,10 +229,12 @@ impl NotificationCenter {
             unread_mentions: HashSet::new(),
             tray,
             #[cfg(target_os = "linux")]
+            wake: wake.clone(),
+            #[cfg(target_os = "linux")]
             desktop: if app.read(cx).mode.demo {
                 None
             } else {
-                DesktopNotifications::start()
+                DesktopNotifications::start(wake.clone())
             },
             #[cfg(target_os = "linux")]
             desktop_close: Vec::new(),
@@ -244,6 +261,32 @@ impl NotificationCenter {
             _locale_observation: locale_observation,
             _agent_subscription: agent_subscription,
         };
+        #[cfg(target_os = "linux")]
+        cx.spawn(async move |this, cx| {
+            let mut cadence = IDLE_TICK;
+            let timer = cx.background_executor().timer(cadence);
+            tokio::pin!(timer);
+            loop {
+                let elapsed = tokio::select! {
+                    _ = &mut timer => true,
+                    _ = wake.notified() => false,
+                    _ = single_instance::wait_for_activity() => false,
+                };
+                let Ok(next_cadence) = this.update(cx, |center, cx| {
+                    center.tick(cx);
+                    center.tick_interval()
+                }) else {
+                    break;
+                };
+                // GPUI's dispatcher still runs a scheduled timer if its receiver is dropped.
+                if elapsed || next_cadence != cadence {
+                    cadence = next_cadence;
+                    timer.set(cx.background_executor().timer(cadence));
+                }
+            }
+        })
+        .detach();
+        #[cfg(not(target_os = "linux"))]
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
@@ -975,6 +1018,8 @@ impl NotificationCenter {
         if !self.call_opening.insert(key) {
             return;
         }
+        #[cfg(target_os = "linux")]
+        self.wake.notify_one();
         let options = ring_card_options(slot, area);
         open_popup(
             options,
@@ -1121,6 +1166,8 @@ impl NotificationCenter {
         if !self.opening.insert(id) {
             return;
         }
+        #[cfg(target_os = "linux")]
+        self.wake.notify_one();
         open_popup(
             popup_options(slot, area),
             cx,
@@ -1145,6 +1192,8 @@ impl NotificationCenter {
         };
         if self.pill.is_none() && !self.pill_opening {
             self.pill_opening = true;
+            #[cfg(target_os = "linux")]
+            self.wake.notify_one();
             open_popup(
                 popup_options(slot, area),
                 cx,
@@ -1214,6 +1263,22 @@ impl NotificationCenter {
 
     fn is_dismissed(&self, id: u64) -> bool {
         self.stack.get(id).is_none_or(|toast| toast.dismissed)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn tick_interval(&self) -> Duration {
+        // Desktop notifications animate in the daemon. Only our own popups need frame-rate ticks.
+        if self.windows.is_empty()
+            && self.opening.is_empty()
+            && self.call_windows.is_empty()
+            && self.call_opening.is_empty()
+            && self.pill.is_none()
+            && !self.pill_opening
+        {
+            IDLE_TICK
+        } else {
+            TICK
+        }
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -1725,7 +1790,12 @@ impl NotificationCenter {
             self.last_tray_presence = None;
         } else if self.tray.is_none() && !self.demo_mode {
             let presence = tray_presence_from(self.app.read(cx), !self.unread_mentions.is_empty());
-            self.tray = Tray::new(presence, self.app_icon.png());
+            self.tray = Tray::new(
+                presence,
+                self.app_icon.png(),
+                #[cfg(target_os = "linux")]
+                self.wake.clone(),
+            );
             self.last_tray_presence = None;
         }
     }

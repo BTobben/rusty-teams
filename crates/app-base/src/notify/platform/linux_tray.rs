@@ -1,13 +1,14 @@
 //! Tray icon on Linux through the StatusNotifierItem D-Bus protocol (KDE Plasma
 //! natively; GNOME with the AppIndicator extension).
 
-use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 
 use chatsvc::ForcedKind;
 use ksni::blocking::{Handle, TrayMethods as _};
 use ksni::menu::{CheckmarkItem, StandardItem, SubMenu};
 use ksni::{Category, Icon, MenuItem, ToolTip};
+use tokio::sync::Notify;
 
 use super::{TrayCommand, TrayPresence};
 use crate::linux_desktop::DESKTOP_ID;
@@ -40,6 +41,7 @@ impl Labels {
 
 struct Item {
     commands: Sender<TrayCommand>,
+    wake: Arc<Notify>,
     labels: Labels,
     title: String,
     forced: Option<ForcedKind>,
@@ -50,7 +52,9 @@ struct Item {
 
 impl Item {
     fn send(&self, command: TrayCommand) {
-        let _ = self.commands.send(command);
+        if self.commands.send(command).is_ok() {
+            self.wake.notify_one();
+        }
     }
 }
 
@@ -181,11 +185,12 @@ pub struct Tray {
 
 impl Tray {
     /// `None` when there is no session bus or no tray host (no StatusNotifierWatcher).
-    pub fn new(presence: TrayPresence, icon_png: &[u8]) -> Option<Self> {
+    pub fn new(presence: TrayPresence, icon_png: &[u8], wake: Arc<Notify>) -> Option<Self> {
         let (plain, dotted) = tray_icons(icon_png)?;
         let (sender, receiver) = channel();
         let item = Item {
             commands: sender,
+            wake,
             labels: Labels::current(),
             title: presence.title,
             forced: presence.forced,
@@ -322,6 +327,7 @@ mod tests {
         let (sender, _receiver) = channel();
         let item = Item {
             commands: sender,
+            wake: Arc::new(Notify::new()),
             labels: Labels::current(),
             title: "Available".into(),
             forced: Some(ForcedKind::Busy),
