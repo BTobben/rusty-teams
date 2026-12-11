@@ -4,7 +4,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::browser::{Browser, RendererState};
-use crate::targets::LoginState;
+use crate::targets::{LoginState, login_state};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserEvent {
@@ -95,9 +95,9 @@ async fn run(browser: Browser, config: WatchdogConfig, sender: mpsc::Sender<Brow
                 }
             }
             let required = browser
-                .status()
+                .tabs()
                 .await
-                .is_ok_and(|status| status.login_state == LoginState::Required);
+                .is_ok_and(|tabs| login_state(&tabs) == LoginState::Required);
             if required {
                 let first_seen = *login_since.get_or_insert_with(tokio::time::Instant::now);
                 if first_seen.elapsed() >= config.login_grace && !login_announced {

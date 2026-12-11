@@ -194,6 +194,31 @@ async fn stop_closes_the_browser_over_cdp() {
 }
 
 #[tokio::test]
+async fn watchdog_checks_browser_version_once_per_poll() {
+    let harness = harness().await;
+    harness.mock.start(&[LOGIN]).await;
+    let config = WatchdogConfig {
+        poll_interval: Duration::from_secs(60),
+        login_grace: Duration::ZERO,
+        ..WatchdogConfig::default()
+    };
+    let mut watchdog = Watchdog::spawn(harness.browser.clone(), config);
+
+    assert_eq!(
+        next_event(&mut watchdog.events).await,
+        BrowserEvent::Started
+    );
+    assert_eq!(
+        next_event(&mut watchdog.events).await,
+        BrowserEvent::LoginRequired
+    );
+    assert_eq!(
+        harness.mock.requests(),
+        ["GET /json/version", "GET /json/list"]
+    );
+}
+
+#[tokio::test]
 async fn watchdog_reports_start_death_and_restart() {
     let harness = harness().await;
     harness.browser.ensure_running().await.unwrap();
