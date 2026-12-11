@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-use crate::{HOST_ARGUMENT, Reply, Request};
+use crate::{HOST_ARGUMENT, Reply, Request, SignInPhase};
 
 const STARTUP: Duration = Duration::from_secs(8);
 const GRACEFUL_STOP: Duration = Duration::from_secs(2);
@@ -28,6 +28,7 @@ struct Pending {
 pub struct WebKitTransport {
     requests: mpsc::Sender<Pending>,
     events: broadcast::Sender<TabEvent>,
+    sign_in: watch::Receiver<Option<SignInPhase>>,
     shutdown: watch::Sender<bool>,
     stopped: watch::Receiver<bool>,
 }
@@ -44,12 +45,21 @@ impl WebKitTransport {
             .map_err(|error| unavailable(error.to_string()))?;
         let (requests, receiver) = mpsc::channel(32);
         let (events, _) = broadcast::channel(128);
+        let (sign_in_updates, sign_in) = watch::channel(None);
         let (shutdown, stopping) = watch::channel(false);
         let (finished, stopped) = watch::channel(false);
-        let task = tokio::spawn(drive(process, receiver, events.clone(), stopping, finished));
+        let task = tokio::spawn(drive(
+            process,
+            receiver,
+            events.clone(),
+            sign_in_updates,
+            stopping,
+            finished,
+        ));
         let transport = Self {
             requests,
             events,
+            sign_in,
             shutdown,
             stopped,
         };
@@ -66,10 +76,14 @@ impl WebKitTransport {
         }
     }
 
-    pub async fn show_login(&self, visible: bool) -> Result<()> {
+    pub fn sign_in(&self) -> watch::Receiver<Option<SignInPhase>> {
+        self.sign_in.clone()
+    }
+
+    pub async fn show_login(&self, visible: bool) -> Result<bool> {
         self.request("Host.show", json!({"visible": visible}))
             .await
-            .map(drop)
+            .map(|value| value == true)
     }
 
     pub async fn stop(&self) {
@@ -202,6 +216,7 @@ async fn drive(
     mut child: Child,
     mut requests: mpsc::Receiver<Pending>,
     events: broadcast::Sender<TabEvent>,
+    sign_in: watch::Sender<Option<SignInPhase>>,
     mut stopping: watch::Receiver<bool>,
     finished: watch::Sender<bool>,
 ) {
@@ -244,6 +259,9 @@ async fn drive(
                     Ok(Reply::Event { method, params }) => {
                         let _ = events.send(TabEvent { method, params });
                     }
+                    Ok(Reply::SignIn { phase }) => {
+                        sign_in.send_replace(Some(phase));
+                    }
                     Err(_) => break,
                 }
             }
@@ -277,9 +295,12 @@ mod tests {
         let pid = process.id().unwrap();
         let (_requests, receiver) = mpsc::channel(1);
         let (events, _) = broadcast::channel(1);
+        let (sign_in, _) = watch::channel(None);
         let (stop, stopping) = watch::channel(false);
         let (finished, mut stopped) = watch::channel(false);
-        let task = tokio::spawn(drive(process, receiver, events, stopping, finished));
+        let task = tokio::spawn(drive(
+            process, receiver, events, sign_in, stopping, finished,
+        ));
 
         stop.send(true).unwrap();
         tokio::time::timeout(

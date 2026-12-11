@@ -118,9 +118,31 @@ pub fn start_webkitgtk(profile: &Path) -> Option<Arc<dyn session::Transport>> {
             let transport = Arc::new(transport);
             let _ = WEBKITGTK.set(transport.clone());
             if first_run {
-                LOGIN_LAUNCH.store(LoginLaunch::Shown as u8, Ordering::SeqCst);
-                publish_sign_in(BrowserSignInState::AwaitingSignIn);
+                LOGIN_LAUNCH.store(LoginLaunch::Opening as u8, Ordering::SeqCst);
+                publish_sign_in(BrowserSignInState::Opening);
             }
+            let mut sign_in = transport.sign_in();
+            app_base::runtime::handle().spawn(async move {
+                use teams_webkitgtk::SignInPhase;
+                loop {
+                    match *sign_in.borrow_and_update() {
+                        Some(SignInPhase::AwaitingSignIn) => {
+                            LOGIN_LAUNCH.store(LoginLaunch::Shown as u8, Ordering::SeqCst);
+                            publish_sign_in(BrowserSignInState::AwaitingSignIn);
+                        }
+                        Some(SignInPhase::ReturnedToTeams)
+                            if login_launch() != LoginLaunch::Idle =>
+                        {
+                            publish_sign_in(BrowserSignInState::Finishing);
+                            trigger_live_retry();
+                        }
+                        _ => {}
+                    }
+                    if sign_in.changed().await.is_err() {
+                        break;
+                    }
+                }
+            });
             Some(transport)
         }
         Err(error) => {
@@ -184,10 +206,19 @@ pub fn request_login_window(force: bool) {
                 )
                 .is_ok()
         {
+            LOGIN_LAUNCH.store(LoginLaunch::Shown as u8, Ordering::SeqCst);
             app_base::runtime::handle().spawn(async move {
-                match transport.show_login(true).await {
-                    Ok(()) => publish_sign_in(BrowserSignInState::AwaitingSignIn),
-                    Err(error) => publish_sign_in(BrowserSignInState::Failed(error.to_string())),
+                let result = transport.show_login(true).await;
+                if login_launch() == LoginLaunch::Idle {
+                    return;
+                }
+                match result {
+                    Ok(true) => publish_sign_in(BrowserSignInState::AwaitingSignIn),
+                    Ok(false) => publish_sign_in(BrowserSignInState::Finishing),
+                    Err(error) => {
+                        LOGIN_LAUNCH.store(LoginLaunch::Idle as u8, Ordering::SeqCst);
+                        publish_sign_in(BrowserSignInState::Failed(error.to_string()));
+                    }
                 }
             });
         }

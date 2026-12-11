@@ -20,7 +20,7 @@ use webkit6::{
     UserScriptInjectionTime::Start, WebView, soup,
 };
 
-use crate::{Reply, Request};
+use crate::{Reply, Request, SignInPhase};
 
 const WORLD: &str = "rusty-teams";
 const MESSAGE: &str = "rustyTeamsBinding";
@@ -42,6 +42,7 @@ struct Host {
     main_loop: glib::MainLoop,
     sites: Sites,
     committed: Cell<bool>,
+    signing_in: Cell<bool>,
     next_script: Cell<u64>,
     scripts: RefCell<HashMap<String, UserScript>>,
     bindings: RefCell<HashMap<String, UserScript>>,
@@ -51,6 +52,7 @@ struct Host {
 struct Sites {
     start: &'static str,
     origins: &'static [&'static str],
+    is_login: fn(&str) -> bool,
 }
 
 impl Sites {
@@ -91,6 +93,7 @@ pub fn run_host(profile: &Path) -> HostResult<()> {
         Sites {
             start: App::Teams.start_url(false),
             origins: App::Teams.origins(),
+            is_login: is_login_url,
         },
     )
 }
@@ -133,7 +136,6 @@ fn run(profile: &Path, sites: Sites) -> HostResult<()> {
 impl Host {
     fn new(profile: &Path, sites: Sites) -> HostResult<Rc<Self>> {
         gtk::init().map_err(|error| error.to_string())?;
-        let first_run = !profile.exists();
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -193,14 +195,12 @@ impl Host {
             main_loop: main_loop.clone(),
             sites,
             committed: Cell::new(false),
+            signing_in: Cell::new(false),
             next_script: Cell::new(0),
             scripts: RefCell::default(),
             bindings: RefCell::default(),
         });
         host.connect();
-        if first_run {
-            host.window.present();
-        }
         host.view.load_uri(sites.start);
         Ok(host)
     }
@@ -210,20 +210,32 @@ impl Host {
             window.set_visible(false);
             glib::Propagation::Stop
         });
-        let window = self.window.downgrade();
+        let host = Rc::downgrade(self);
         self.view.connect_uri_notify(move |view| {
-            let Some(window) = window.upgrade() else {
-                return;
-            };
+            let Some(host) = host.upgrade() else { return };
             let Some(uri) = view.uri() else { return };
-            let host = Url::parse(&uri)
+            let hostname = Url::parse(&uri)
                 .ok()
                 .and_then(|url| url.host_str().map(str::to_owned));
-            if let Some(host) = host {
-                window.set_title(Some(&format!("Rusty Teams sign-in — {host}")));
+            if let Some(hostname) = hostname {
+                host.window
+                    .set_title(Some(&format!("Rusty Teams sign-in — {hostname}")));
             }
-            if is_login_url(&uri) {
-                window.present();
+            if (host.sites.is_login)(&uri) {
+                host.window.present();
+                if !host.signing_in.replace(true) {
+                    write(&Reply::SignIn {
+                        phase: SignInPhase::AwaitingSignIn,
+                    });
+                }
+            } else if host.sites.allows(&uri) {
+                // Keep the page running for the native client, but hide it before it can paint.
+                host.window.set_visible(false);
+                if host.signing_in.replace(false) {
+                    write(&Reply::SignIn {
+                        phase: SignInPhase::ReturnedToTeams,
+                    });
+                }
             }
         });
         let sites = self.sites;
@@ -239,7 +251,11 @@ impl Host {
                 else {
                     return false;
                 };
-                if !uri.starts_with("https://") && uri != "about:blank" && !sites.allows(&uri) {
+                if !uri.starts_with("https://")
+                    && uri != "about:blank"
+                    && !sites.allows(&uri)
+                    && !(sites.is_login)(&uri)
+                {
                     decision.ignore();
                     return true;
                 }
@@ -299,17 +315,22 @@ impl Host {
         match method {
             "Host.status" => {
                 return Ok(json!({
-                    "login_pending": self.view.uri().is_some_and(|uri| is_login_url(&uri)),
+                    "login_pending": self.signing_in.get(),
                     "app_tab_open": self.on_teams(),
                 }));
             }
             "Host.show" => {
-                if params["visible"] == true {
+                let visible = params["visible"] == true
+                    && self
+                        .view
+                        .uri()
+                        .is_some_and(|uri| uri != "about:blank" && !self.sites.allows(&uri));
+                if visible {
                     self.window.present();
                 } else {
                     self.window.set_visible(false);
                 }
-                return Ok(Value::Null);
+                return Ok(json!(visible));
             }
             "Page.removeScriptToEvaluateOnNewDocument" => {
                 if let Some(script) = self
@@ -514,6 +535,7 @@ mod tests {
         let sites = Sites {
             start: App::Teams.start_url(false),
             origins: App::Teams.origins(),
+            is_login: is_login_url,
         };
         assert!(sites.allows("https://teams.cloud.microsoft/v2/"));
         assert!(sites.allows("https://teams.microsoft.com/"));
@@ -533,11 +555,14 @@ mod tests {
     #[ignore = "requires GTK display and loopback HTTP, run with xvfb-run"]
     fn local_webkit_session() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let origin: &'static str = format!("http://{}", listener.local_addr().unwrap()).leak();
+        let address = listener.local_addr().unwrap();
+        let origin: &'static str = format!("http://{address}").leak();
+        let login = format!("http://localhost:{}/sign-in", address.port());
         let start = format!("{origin}/").leak();
         let sites = Sites {
             start,
             origins: Box::leak(Box::new([origin])),
+            is_login: |uri| uri.starts_with("http://localhost:"),
         };
         listener.set_nonblocking(true).unwrap();
         let (stop, closed) = std::sync::mpsc::channel::<()>();
@@ -563,10 +588,30 @@ mod tests {
                 );
             }
         });
-        let profile = tempfile::tempdir().unwrap();
-        let host = Host::new(profile.path(), sites).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let profile = temporary.path().join("profile");
+        let host = Host::new(&profile, sites).unwrap();
         glib::MainContext::default().block_on(async {
             loaded(&host).await;
+            assert!(!host.window.is_visible());
+            host.view.load_uri(&login);
+            for _ in 0..100 {
+                if host.signing_in.get() && !host.view.is_loading() {
+                    break;
+                }
+                glib::timeout_future(Duration::from_millis(50)).await;
+            }
+            assert!(host.signing_in.get());
+            assert!(host.window.is_visible());
+            host.view.load_uri(sites.start);
+            loaded(&host).await;
+            assert!(!host.signing_in.get());
+            assert!(!host.window.is_visible());
+            assert_eq!(
+                host.handle("Host.show", &json!({"visible": true})).await,
+                Ok(json!(false))
+            );
+            assert!(!host.window.is_visible());
             let value = host
                 .evaluate("Promise.resolve({value: 42});")
                 .await
@@ -624,7 +669,7 @@ mod tests {
             host.window.destroy();
         });
         drop(host);
-        let host = Host::new(profile.path(), sites).unwrap();
+        let host = Host::new(&profile, sites).unwrap();
         glib::MainContext::default().block_on(async {
             loaded(&host).await;
             assert_eq!(

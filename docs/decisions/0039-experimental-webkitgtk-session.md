@@ -13,7 +13,7 @@ A managed Chromium session has a resident memory cost even after its Teams tab p
 
 Build the host with the optional `webkitgtk` feature. `TEAMS_WEBKITGTK=1` selects it for a work account in its home organization. The app launches GTK in a child process with private pipes, so GTK has its own main loop. The existing session transport drives the host. A failure to start the host uses the configured browser.
 
-The host runs session scripts only on the exact Teams work origins. It keeps a private, persistent profile under the account data directory. Sign-out removes that profile. The cookie adapter can extend the lifetime of the existing MSAL cache key. The login window shows the current host and stays hidden after the Rust session comes online.
+The host runs session scripts only on the exact Teams work origins. It keeps a private, persistent profile under the account data directory. Sign-out removes that profile. The cookie adapter can extend the lifetime of the existing MSAL cache key. The sign-in window hides when Microsoft returns it to Teams. The page keeps running in the background while Rusty Teams finishes signing in.
 
 ## Try it
 
