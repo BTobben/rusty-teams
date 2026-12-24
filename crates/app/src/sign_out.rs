@@ -907,12 +907,21 @@ fn work_paths(data_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 }
 
 fn is_work_entry(name: &str) -> bool {
+    // Both sign-out paths clear a work profile even in builds without the optional host.
+    #[cfg(target_os = "linux")]
+    if name == "WebKitGTK" {
+        return true;
+    }
     WORK_ENTRIES.contains(&name)
         || (cache_suffix(name).is_some()
             && !name.starts_with(TeamsContext::Personal.database_file()))
 }
 
 fn is_account_entry(name: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    if name == "WebKitGTK" {
+        return true;
+    }
     ACCOUNT_ENTRIES.contains(&name) || cache_suffix(name).is_some()
 }
 

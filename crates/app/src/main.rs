@@ -257,6 +257,18 @@ fn main() {
         Some(calling::vaapi_probe::PROBE_FLAG) => {
             calling::vaapi_probe::run_child(raw.next().as_deref());
         }
+        #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+        Some(teams_webkitgtk::HOST_ARGUMENT) => {
+            let result = std::env::args_os()
+                .nth(2)
+                .ok_or_else(|| "Missing WebKitGTK profile directory".to_owned())
+                .and_then(|profile| teams_webkitgtk::run_host(std::path::Path::new(&profile)));
+            if let Err(error) = result {
+                eprintln!("WebKitGTK: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
         _ => {}
     }
     let arguments = match parse_arguments(std::env::args().skip(1)) {

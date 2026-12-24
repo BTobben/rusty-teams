@@ -12,6 +12,7 @@ members = [
     "crates/session",
     "crates/store",
     "crates/webview",
+    "crates/webkitgtk",
     "crates/ui/*",
 ]
 exclude = ["vendor"]

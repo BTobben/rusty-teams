@@ -288,6 +288,16 @@ impl AccountSession {
     fn transport(&self, arguments: &Arguments) -> Arc<dyn session::Transport> {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(browser) = &self.browser {
+            #[cfg(all(target_os = "linux", feature = "webkitgtk"))]
+            if std::env::var_os("TEAMS_WEBKITGTK").is_some_and(|value| value == "1")
+                && arguments.database.is_none()
+                && self.context == TeamsContext::Work
+                && self.start_org.is_none()
+                && let Some(transport) = browser
+                    .start_webkitgtk(&data_path(&self.account, teams_webkitgtk::PROFILE_FOLDER))
+            {
+                return transport;
+            }
             return browser.start(self.store.clone());
         }
         Arc::new(session::CdpTransport::new(

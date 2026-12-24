@@ -134,6 +134,8 @@ After each call, a pseudonymized call report is saved to the app data folder `ca
 <details>
 <summary><b>Linux details</b></summary>
 
+- [Trying the experimental WebKitGTK session host](docs/decisions/0088-experimental-webkitgtk-session.md)
+
 - **X11:** best-effort fallback only, not a supported Linux session. Before working on an X11-only fix, check the [X11 contribution policy](CONTRIBUTING.md#linux-x11).
 - **Install:** on first start the app offers to install itself to `~/.local/share/rusty-teams/teams` and add a menu entry. Settings > General can install, replace or remove it. A deb, rpm, Flatpak, Nix or AppImage install brings its own menu entry, so the app neither offers nor shows the install there; a copy installed before can still be removed.
 - **Tray:** any StatusNotifierItem host, also from the Flatpak: KDE Plasma natively, GNOME with the AppIndicator extension, a Quickshell bar on Hyprland.
