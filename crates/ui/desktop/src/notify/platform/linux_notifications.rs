@@ -171,7 +171,7 @@ impl History {
 }
 
 pub struct DesktopNotifications {
-    commands: Sender<Command>,
+    commands: tokio::sync::mpsc::UnboundedSender<Command>,
     events: Mutex<Receiver<NotificationEvent>>,
     startup: Mutex<Option<Startup>>,
     worker_gone: AtomicBool,
@@ -194,7 +194,7 @@ fn capabilities_support_actions(caps: &[String]) -> bool {
 impl DesktopNotifications {
     /// Clicks, replies and closes wake `waker`'s loop, which then polls them.
     pub fn start(waker: Waker) -> Option<Self> {
-        let (command_tx, command_rx) = channel();
+        let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
         let (event_tx, event_rx) = channel();
         let (ready_tx, ready_rx) = channel();
         thread::Builder::new()
@@ -343,7 +343,7 @@ fn fingerprint(note: &BusNotification) -> u64 {
 }
 
 async fn worker(
-    commands: Receiver<Command>,
+    mut commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
     events: Sender<NotificationEvent>,
     ready: Sender<Result<Capabilities, String>>,
     waker: Waker,
@@ -422,16 +422,18 @@ async fn worker(
                     handle_closed(&message, &by_dbus, &mut history, &events, &waker);
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(40)) => {
+            command = commands.recv() => {
+                let Some(command) = command else { return };
                 let mut latest = None;
                 let mut close = Vec::new();
                 let mut withdraw = Vec::new();
                 let mut clear_history = false;
-                loop {
-                    match commands.try_recv() {
-                        Ok(Command::Shutdown) | Err(TryRecvError::Disconnected) => return,
-                        Err(TryRecvError::Empty) => break,
-                        Ok(Command::Sync { visible, close: closing, withdraw: withdrawing, clear_history: clear }) => {
+                let queued = std::iter::once(command)
+                    .chain(std::iter::from_fn(|| commands.try_recv().ok()));
+                for command in queued {
+                    match command {
+                        Command::Shutdown => return,
+                        Command::Sync { visible, close: closing, withdraw: withdrawing, clear_history: clear } => {
                             close.extend(closing);
                             withdraw.extend(withdrawing);
                             clear_history |= clear;
